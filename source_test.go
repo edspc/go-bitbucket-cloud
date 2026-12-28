@@ -89,13 +89,23 @@ func TestDirectoryRootPagesAndTypes(t *testing.T) {
 			_, _ = fmt.Fprint(w, `{"type":"commit_directory"}`)
 			return
 		}
-		if r.URL.Query().Get("page") != "2" || r.URL.Query().Get("pagelen") != "1" {
-			t.Error("missing page bounds")
+		q := r.URL.Query()
+		if q.Get("pagelen") != "1" {
+			t.Error("missing page limit")
 		}
-		_, _ = fmt.Fprint(w, `{"values":[{"type":"commit_file","path":"a","size":7}],"size":4,"next":"https://evil.invalid/steal"}`)
+		next := ""
+		switch {
+		case !q.Has("page"):
+			next = APIURL + "/repositories/ws/repo-a/src/" + testHead + "/?pagelen=1&page=67Fg%2B%3D"
+		case q.Get("page") == "67Fg+=":
+			next = APIURL + "/repositories/ws/repo-a/src/" + testHead + "/?pagelen=1&page=last"
+		default:
+			t.Errorf("unexpected page %q", q.Get("page"))
+		}
+		_, _ = fmt.Fprintf(w, `{"values":[{"type":"commit_file","path":"a","size":7}],"size":4,"next":%q}`, next)
 	})
 	p, err := c.ListDirectory(t.Context(), "repo-a", testHead, "", 2, 1)
-	if err != nil || len(p.Values) != 1 || p.Values[0].Size != 7 || !p.More || *p.Total != 4 || requests != 2 {
+	if err != nil || len(p.Values) != 1 || p.Values[0].Size != 7 || !p.More || *p.Total != 4 || requests != 4 {
 		t.Fatalf("page = %+v, requests = %d, error = %v", p, requests, err)
 	}
 	c = newTestClient(func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, `{"type":"commit_file"}`) })
@@ -108,5 +118,45 @@ func TestResolveRevisionRejectsInvalidUpstreamCommit(t *testing.T) {
 	c := newTestClient(func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, `{"hash":"short"}`) })
 	if _, err := c.ResolveRevision(t.Context(), "repo-a", "main"); err == nil {
 		t.Fatal("accepted an abbreviated commit")
+	}
+}
+
+func TestDirectoryRejectsUnsafeCursors(t *testing.T) {
+	base := APIURL + "/repositories/ws/repo-a/src/" + testHead + "/platform"
+	for _, cursor := range []string{"https://evil.invalid/steal", base + "2?pagelen=1&page=a", base + "?pagelen=2&page=a", base + "?pagelen=1&page=", base + "?pagelen=1&page=a&page=b", base + "?pagelen=1&page=a&format=meta", strings.Repeat("x", maxPaginationCursorBytes+1)} {
+		requests := 0
+		c := newTestClient(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			if r.URL.Query().Get("format") == "meta" {
+				_, _ = fmt.Fprint(w, `{"type":"commit_directory"}`)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"values":[{"path":"file"}],"next":%q}`, cursor)
+		})
+		if _, err := c.ListDirectoryPage(t.Context(), "repo-a", testHead, "platform", cursor, 1); err == nil || requests != 0 {
+			t.Fatal("accepted invalid input cursor")
+		}
+		if _, err := c.ListDirectoryPage(t.Context(), "repo-a", testHead, "platform", "", 1); err == nil || requests != 2 {
+			t.Fatal("accepted invalid upstream cursor")
+		}
+	}
+}
+
+func TestDirectoryNumberedWalkRejectsCursorCycle(t *testing.T) {
+	pages := 0
+	c := newTestClient(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("format") == "meta" {
+			_, _ = fmt.Fprint(w, `{"type":"commit_directory"}`)
+			return
+		}
+		pages++
+		next := "A"
+		if r.URL.Query().Get("page") == "A" {
+			next = "B"
+		}
+		_, _ = fmt.Fprintf(w, `{"values":[{"path":"file"}],"next":"%s%s?pagelen=1&page=%s"}`, r.URL.Scheme+"://"+r.URL.Host, r.URL.EscapedPath(), next)
+	})
+	if _, err := c.ListDirectory(t.Context(), "repo-a", testHead, "", 4, 1); err == nil || !strings.Contains(err.Error(), "repeated") || pages != 3 {
+		t.Fatalf("cycle: pages=%d err=%v", pages, err)
 	}
 }

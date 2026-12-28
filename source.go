@@ -131,15 +131,93 @@ func (c *Client) SourceFile(ctx context.Context, repo, commit, path string, maxB
 	return SourceFileContent{Data: data, ETag: etag}, nil
 }
 
-func (c *Client) ListDirectory(ctx context.Context, repo, commit, path string, page, limit int) (Page[SourceEntry], error) {
+// DirectoryPage contains one directory listing and its opaque continuation.
+type DirectoryPage struct {
+	Values     []SourceEntry
+	Total      *int
+	NextCursor string
+}
+
+// ListDirectoryPage reads one page. Start with an empty cursor and pass the
+// returned NextCursor unchanged with the same repository, commit, path and limit.
+func (c *Client) ListDirectoryPage(ctx context.Context, repo, commit, path, cursor string, limit int) (DirectoryPage, error) {
+	return c.listDirectoryPage(ctx, repo, commit, path, cursor, limit, nil)
+}
+
+func (c *Client) listDirectoryPage(ctx context.Context, repo, commit, path, cursor string, limit int, seen map[string]bool) (DirectoryPage, error) {
+	target, err := url.Parse(APIURL + c.sourcePath(repo, commit, path))
+	if err != nil {
+		return DirectoryPage{}, err
+	}
+	q := url.Values{"pagelen": {strconv.Itoa(limit)}}
+	if cursor != "" {
+		page, err := directoryCursorPage(cursor, target, limit)
+		if err != nil {
+			return DirectoryPage{}, err
+		}
+		q.Set("page", page)
+	}
 	entry, err := c.sourceMetadata(ctx, repo, commit, path)
 	if err != nil {
-		return Page[SourceEntry]{}, err
+		return DirectoryPage{}, err
 	}
 	if entry.Type != "commit_directory" {
-		return Page[SourceEntry]{}, errors.New("path is not a directory; use get_file for files")
+		return DirectoryPage{}, errors.New("path is not a directory; use get_file for files")
 	}
-	q := url.Values{"page": {strconv.Itoa(page)}, "pagelen": {strconv.Itoa(limit)}}
-	p, err := readPage[SourceEntry](ctx, c, APIURL+c.sourcePath(repo, commit, path)+"?"+q.Encode(), limit)
-	return Page[SourceEntry]{Values: p.Values, Total: p.Size, More: p.Next != ""}, err
+	p, err := readPage[SourceEntry](ctx, c, target.String()+"?"+q.Encode(), limit)
+	if err != nil {
+		return DirectoryPage{}, err
+	}
+	if p.Next != "" {
+		page, err := directoryCursorPage(p.Next, target, limit)
+		if err != nil {
+			return DirectoryPage{}, err
+		}
+		if page == q.Get("page") || seen[page] {
+			return DirectoryPage{}, errors.New("bitbucket repeated the directory cursor")
+		}
+		if seen != nil {
+			seen[page] = true
+		}
+	}
+	return DirectoryPage{Values: p.Values, Total: p.Size, NextCursor: p.Next}, nil
+}
+
+// Only the page token is copied into the request. Never follow a supplied URL.
+func directoryCursorPage(cursor string, target *url.URL, limit int) (string, error) {
+	if len(cursor) > maxPaginationCursorBytes {
+		return "", errors.New("directory cursor exceeds 16 KiB")
+	}
+	next, err := url.Parse(cursor)
+	if err != nil || !samePageCollection(cursor, next, target) {
+		return "", errors.New("directory cursor must match the requested Bitbucket repository, commit and path")
+	}
+	q, err := url.ParseQuery(next.RawQuery)
+	if err != nil || len(q) != 2 || len(q["page"]) != 1 || q.Get("page") == "" || len(q["pagelen"]) != 1 || q.Get("pagelen") != strconv.Itoa(limit) {
+		return "", errors.New("directory cursor must contain a page token and the same limit")
+	}
+	return q.Get("page"), nil
+}
+
+// ListDirectory supports numbered callers by walking up to 20 pages.
+// Prefer ListDirectoryPage to avoid replaying earlier pages.
+func (c *Client) ListDirectory(ctx context.Context, repo, commit, path string, page, limit int) (Page[SourceEntry], error) {
+	if page < 1 || page > maxCollectionPages {
+		return Page[SourceEntry]{}, fmt.Errorf("directory page must be between 1 and %d; use ListDirectoryPage for cursor pagination", maxCollectionPages)
+	}
+	seen := make(map[string]bool)
+	cursor := ""
+	for i := 1; ; i++ {
+		p, err := c.listDirectoryPage(ctx, repo, commit, path, cursor, limit, seen)
+		if err != nil {
+			return Page[SourceEntry]{}, err
+		}
+		if i == page {
+			return Page[SourceEntry]{Values: p.Values, Total: p.Total, More: p.NextCursor != ""}, nil
+		}
+		if p.NextCursor == "" {
+			return Page[SourceEntry]{Total: p.Total}, nil
+		}
+		cursor = p.NextCursor
+	}
 }
