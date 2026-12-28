@@ -1,0 +1,60 @@
+name: Release check
+
+# Runs the release tooling as the Release workflow and GoReleaser would, without committing or
+# publishing anything, on pull requests that change how releases are made: the release tools
+# come from go-release-actions, whose tests do not cover how this repository calls them.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/workflows/release-check.yml
+      - .goreleaser.yaml
+      - VERSION
+      - Makefile
+      - go.mod
+      - docs/**
+      - README.md
+
+permissions:
+  contents: read
+
+jobs:
+  release-dry-run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check that the release and dry run use matching actions
+        run: |
+          for line in 'uses: goreleaser/goreleaser-action@' '^ +version: ' 'uses: edspc/go-release-actions/bump@' '^ +file: ' '^ +pattern: '; do
+            expected=$(grep -m1 -E "$line" .github/workflows/release.yml)
+            grep -qxF -- "$expected" .github/workflows/release-check.yml
+          done
+      - name: Verify the module builds
+        run: make build
+      - name: Run GoReleaser without publishing
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
+        with:
+          distribution: goreleaser
+          version: v2.18.3
+          args: release --snapshot --clean
+      - name: Raise version as a release would
+        id: version
+        uses: edspc/go-release-actions/bump@14f3e2c0b2fa2023d2ac52a8d72cd760cf53c96c
+        with:
+          part: patch
+          file: VERSION
+          pattern: '^([0-9]+[.][0-9]+[.][0-9]+)$'
+      - name: Check the raised version
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          IFS=. read -r major minor patch <<< "$(git show HEAD:VERSION)"
+          test "$NEW_VERSION" = "$major.$minor.$((patch + 1))"
+          grep -Fxq "$NEW_VERSION" VERSION

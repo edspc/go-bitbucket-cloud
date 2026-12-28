@@ -1,0 +1,16 @@
+version: 2
+project_name: go-bitbucket-cloud
+
+# The Git tag publishes the module. GitHub provides source downloads.
+builds:
+  - skip: true
+checksum:
+  disable: true
+changelog:
+  use: git
+release:
+  use_existing_draft: true
+  github:
+    owner: edspc
+    name: go-bitbucket-cloud
+  name_template: '{{ .Tag }}'

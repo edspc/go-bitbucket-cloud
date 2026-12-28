@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version part to increase for a branch release. Dispatch on an existing tag to retry publication.'
+        required: true
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+        default: patch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  security:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/security.yml
+    secrets:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+  release:
+    needs: security
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify the tag for publication retry
+        if: github.ref_type == 'tag'
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+            [[ "$(git rev-parse "$GITHUB_REF^{commit}")" != "$(git rev-parse HEAD)" ]] ||
+            ! grep -Fxq "${GITHUB_REF_NAME#v}" VERSION; then
+            echo 'The release tag must match the version in the checked-out commit.' >&2
+            exit 1
+          fi
+      - name: Raise version
+        id: version
+        if: github.ref_type == 'branch'
+        uses: edspc/go-release-actions/bump@14f3e2c0b2fa2023d2ac52a8d72cd760cf53c96c
+        with:
+          part: ${{ inputs.bump }}
+          file: VERSION
+          pattern: '^([0-9]+[.][0-9]+[.][0-9]+)$'
+      - name: Check the release destination
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.version.outputs.version) }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          major=${RELEASE_TAG%%.*}
+          module=github.com/edspc/go-bitbucket-cloud
+          if [[ "$major" != v0 && "$major" != v1 ]]; then
+            module="$module/$major"
+          fi
+          if [[ "$(go list -m)" != "$module" ]]; then
+            echo "Release $RELEASE_TAG requires module path $module" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == branch ]] && git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            echo 'The release tag already exists.' >&2
+            exit 1
+          fi
+          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --slurp)
+          conflict=$(jq -r --arg tag "$RELEASE_TAG" --arg ref "$GITHUB_REF_TYPE" '
+            any(.[][];
+              (.tag_name == $tag or .name == $tag) and
+              ($ref == "branch" or .draft != true or .tag_name != $tag or .name != $tag))
+          ' <<< "$releases")
+          if [[ "$conflict" == true ]]; then
+            echo 'A published release or a conflicting draft already exists.' >&2
+            exit 1
+          fi
+          echo "Publishing $RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
+      - name: Test
+        run: make test
+      - name: Commit version and tag locally
+        if: github.ref_type == 'branch'
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add VERSION
+          git commit -m "Release v$RELEASE_VERSION"
+          git tag -a "v$RELEASE_VERSION" -m "Release v$RELEASE_VERSION"
+      - name: Push version commit and tag
+        if: github.ref_type == 'branch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            push --atomic origin "HEAD:refs/heads/$GITHUB_REF_NAME" "refs/tags/v$RELEASE_VERSION"
+      - name: Build and publish with GoReleaser
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
+        with:
+          distribution: goreleaser
+          version: v2.18.3
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GORELEASER_CURRENT_TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.version.outputs.version) }}

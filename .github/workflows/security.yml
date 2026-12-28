@@ -1,0 +1,59 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+    secrets:
+      SNYK_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+# Every action, image and tool is pinned by commit, digest or checksum: a tag can be moved to
+# other code, which would then run next to SNYK_TOKEN or decide what the scans report.
+jobs:
+  snyk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      # The standalone CLI, checked against its published SHA-256; the npm package would pull
+      # dependencies by version range into the process that holds the token.
+      - name: Install the Snyk CLI
+        run: |
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/snyk" \
+            https://downloads.snyk.io/cli/v1.1308.0/snyk-linux
+          echo "a916d3ec9e6c27d56cf67664459885512758a1ae94418ba430fcb92e86c32ae1  $RUNNER_TEMP/snyk" | sha256sum --check --strict
+          chmod +x "$RUNNER_TEMP/snyk"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Scan dependencies and code
+        run: |
+          test -n "$SNYK_TOKEN"
+          make snyk
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+
+  # The scans of make osv, by the scanner of the official OSV-Scanner action. Its image is run
+  # by digest, since the action names it by a tag; the scanner is called directly, so its own
+  # exit code fails the step.
+  osv-scanner:
+    runs-on: ubuntu-latest
+    env:
+      OSV_SCANNER: ghcr.io/google/osv-scanner-action@sha256:71ad04ab2f8798be47870f9b18817ad317c2f8f2f97aa6726ba10d5578bc174a # v2.6.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Scan dependencies
+        run: >-
+          docker run --rm --volume "$PWD:/src:ro" --workdir /src --entrypoint /root/osv-scanner "$OSV_SCANNER"
+          scan source --recursive --no-call-analysis=go ./
